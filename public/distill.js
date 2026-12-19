@@ -12,8 +12,10 @@
   "use strict";
 
   const API_URL = "https://api.anthropic.com/v1/messages";
-  const MODEL = "claude-haiku-4-5"; // 트랜스크립트(번역·정리) — 가장 저렴(입력 $1·출력 $5/1M)
-  const STRUCT_MODEL = "claude-sonnet-5"; // 구조 요약(시사점·마케터 관점·챕터)만 상위 모델로 — 인사이트 품질↑
+  const MODEL = "claude-haiku-4-5"; // 긴 영상의 트랜스크립트 청크(번역·정리) — 가장 저렴(입력 $1·출력 $5/1M)
+  // 구조 요약(시사점·관점·챕터)과 짧은 영상의 단일 패스는 상위 모델로. 짧은 영상을 Haiku 한 번에
+  // 맡겼더니 시점을 지어내고 원문 관계를 뒤섞었다(2026-12-19). 짧아서 비용 차이는 몇 센트다.
+  const STRUCT_MODEL = "claude-sonnet-5";
   const MAX_OUT = 16000; // 일반 호출의 max_tokens(트랜스크립트 청크·2차 명령)
   // 구조 요약은 한 번의 호출로 목차 전체(챕터마다 3~5문장)+시사점+용어+인용을 만든다.
   // 16000으로는 예산이 모자라 모델이 챕터 수를 스스로 줄여 목차가 중간에서 끊겼다.
@@ -25,6 +27,9 @@
   const MAX_ATTEMPTS = 5; // 호출당 끊김 재시도
   const STRUCTURE_INPUT_CAP = 40000; // 구조 요약 입력 상한(초장편은 대표 발췌)
   const CONCURRENCY = 3; // 청크 동시 처리 개수
+  // 모델에 주는 [초] 기준점 간격(문자). 280자일 때 1분 영상에 기준점이 3개뿐이라 시점을 짐작했다.
+  const ANCHOR_CHARS = 160;
+  const CHAPTER_SNAP_SEC = 120; // 챕터를 이 거리 안의 문단 시작으로 맞춘다
 
   let _apiKey = ""; // distill() 호출 동안만 유지
   let _context = ""; // 독자가 주입한 맥락(관심사·배경). distill() 호출 동안만 유지
@@ -167,6 +172,8 @@
 - transcript는 "요약"이 아니라 영상 흐름을 따라간 충실한 한글·원문 병기 정리다. original에는 원어 문단을, korean에는 그 번역을 담는다. 중요한 논지·근거·숫자·사례를 빠뜨리지 않는다.
 - 원문이 이미 한국어인 영상(원어=한국어)은 번역이 필요 없다. 이 경우 original에 한국어 본문을 담고 korean은 빈 문자열("")로 둔다. 같은 한국어를 korean에 또 적어 중복시키지 마라(keyQuotes도 동일).
 - 자막의 자동 분절(짧은 조각)을 의미 단위 문단으로 자연스럽게 묶는다.
+- [Music]·[Applause]·(웃음) 같은 소리·효과 표시는 발화가 아니다. 번역하지 말고, "음악이 흐른다" 같은 장면 해설로 바꾸지도 마라. 원문에 없는 상황 묘사를 덧붙이지 않는다.
+- 각 줄 앞 [초]는 그 줄이 시작되는 시점이다. 문단·챕터·인용의 seconds는 그 내용이 실제로 들어 있는 줄의 [초]로 잡는다. 앞부분이라고 0을 넣거나 기준점 사이를 짐작으로 채우지 마라.
 - 화자 구분: 인터뷰·대담·여러 명이 등장하는 영상이면 각 문단의 speaker를 채워 누구의 말인지 구분한다. 영상 제목·채널·맥락에서 이름을 알 수 있으면 실제 이름(예: 진행자명, 게스트명)을, 모르면 '진행자'/'게스트' 또는 '화자 A'·'화자 B'로 **전체에서 일관되게** 표기한다. 이름을 지어내지 말 것. 단독 발화·내레이션처럼 화자 구분이 무의미하면 speaker는 빈 문자열로 둔다.
 - chapters는 영상의 구조를 한눈에 보여주는 목차다. 자막에 붙은 [초] 타임스탬프를 이용해 각 챕터의 seconds를 정확히 채운다. 영상 흐름의 전환점마다 챕터를 나눠 너무 성기지 않게 하되, 자잘하게 쪼개지도 마라.
 - 각 챕터의 summary는 "한 줄 예고(티저)"가 아니라 그 구간만 읽어도 내용이 파악되는 3~5문장 요약이다. 핵심 논지·근거·논리 전개와 그 구간에 나온 핵심 사례·숫자·고유명사를 담아 충실히 쓴다(단, 원문에 없는 것을 지어내지 말 것). 더 깊은 해설은 별도 기능이 담당하니 여기서는 '충실한 요약' 수준을 목표로 한다.
@@ -201,7 +208,8 @@
     if (_libraryPerspective) return SYSTEM.replace(
       '독자는 SK하이닉스의 반도체 마케터이며, AI 산업 동향에 관심이 많다. 단, 이 페르소나는 "기본 렌즈"일 뿐이다.',
       '이번 독자는 개인 서재의 관점을 사용한다. 아래 서재 관점이 기본 업무 페르소나보다 우선한다.'
-    ).replace(/- marketerAngle: 반도체\/AI 마케팅[\s\S]*?  · notes는/, '- marketerAngle: 아래 서재 관점과 실제로 연결되는 해석만 제시한다. 업무·반도체 연결을 강제하지 않는다.\n  · notes는') +
+    ).replace(/- marketerAngle: 반도체\/AI 마케팅[\s\S]*?  · notes는/, '- marketerAngle: 아래 서재 관점과 실제로 연결되는 해석만 제시한다. 업무·반도체 연결을 강제하지 않는다.\n' +
+      '  · 연결이 약하거나 없으면 relevance를 low/none으로 솔직히 표시하고 notes에 그 점을 밝힌다. 관점의 키워드를 영상에 억지로 끼워 맞추지 마라.\n  · notes는') +
       `\n\n[서재에서 전달한 관점]\n${_context}\n관점은 해석에만 적용한다. 원문 번역이나 실제 인용을 바꾸지 않는다.`;
     if (!_context) return SYSTEM;
     return (
@@ -231,10 +239,104 @@
     for (const seg of segments) {
       if (buf === "") bufStart = seg.start;
       buf += (buf ? " " : "") + seg.text;
-      if (buf.length >= 280) { lines.push(`[${bufStart}] ${buf}`); buf = ""; }
+      if (buf.length >= ANCHOR_CHARS) { lines.push(`[${bufStart}] ${buf}`); buf = ""; }
     }
     if (buf) lines.push(`[${bufStart}] ${buf}`);
     return lines.join("\n");
+  }
+
+  // [Music] 같은 소리 표시만 있는 조각은 뺀다. 남겨두면 첫 기준점이 0초가 되어 말이 시작되기 전부터
+  // 본문이 있는 것처럼 보이고, 모델이 "음악이 흐른다"는 해설을 지어냈다.
+  function speechSegments(segments) {
+    const out = [];
+    for (const seg of segments || []) {
+      const text = String((seg && seg.text) || "").replace(/\[[^\]]*\]|[♪♫]/g, " ").replace(/\s+/g, " ").trim();
+      if (!/[\p{L}\p{N}]/u.test(text) || /^\([^)]*\)$/.test(text)) continue;
+      out.push(Object.assign({}, seg, { text }));
+    }
+    return out;
+  }
+
+  // ── 타임스탬프 보정 ──────────────────────────────────────────────────────
+  // 모델은 [초] 기준점 사이의 시점을 짐작한다. 문단·인용은 원문을 실제 자막 조각과 맞춰 보고 그 조각의
+  // 시작 초로 바꾼다. 챕터는 원문이 없으니 모델이 같은 기준으로 매긴 가장 가까운 문단의 보정값을 따른다.
+  function normForMatch(s) {
+    return String(s || "").replace(/\[[^\]]*\]/g, "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+  }
+
+  function buildMatchIndex(segments) {
+    let text = "";
+    const offs = [], starts = [];
+    for (const seg of segments) {
+      const n = normForMatch(seg.text);
+      if (!n) continue;
+      offs.push(text.length);
+      starts.push(Math.max(0, Math.floor(Number(seg.start) || 0)));
+      text += n;
+    }
+    return { text, offs, starts };
+  }
+
+  function secondsAt(index, pos) {
+    let lo = 0, hi = index.offs.length - 1, ans = 0;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (index.offs[mid] <= pos) { ans = mid; lo = mid + 1; } else hi = mid - 1;
+    }
+    return index.starts[ans];
+  }
+
+  // 원문 앞부분이 자막 어디서 시작하는지 찾는다. 같은 구절이 여러 번이면 `from` 이후·모델 시점에 가까운 쪽.
+  function findSeconds(index, original, near, from) {
+    const n = normForMatch(original);
+    for (const len of [40, 24, 14]) {
+      const probe = n.slice(0, len);
+      if (probe.length < 8) break;
+      let best = null;
+      for (let pos = index.text.indexOf(probe); pos >= 0; pos = index.text.indexOf(probe, pos + 1)) {
+        const sec = secondsAt(index, pos);
+        const score = (pos >= from ? 0 : 1e9) + Math.abs(sec - near);
+        if (!best || score < best.score) best = { score, sec, pos };
+      }
+      if (best) return best;
+    }
+    return null;
+  }
+
+  function realignTimestamps(result, segments) {
+    if (!result || !segments || !segments.length) return result;
+    const index = buildMatchIndex(segments);
+    if (!index.text) return result;
+    const first = index.starts[0], last = index.starts[index.starts.length - 1];
+    const clamp = (s) => Math.min(last, Math.max(first, Math.floor(Number(s) || 0)));
+    const set = (item, sec) => { item.seconds = sec; item.timestamp = fmtTimestamp(sec); };
+
+    const paras = []; // [모델이 매긴 초, 보정한 초]
+    let from = 0;
+    for (const p of Array.isArray(result.transcript) ? result.transcript : []) {
+      if (!p || !p.original) continue; // 실패 구간 안내(원문 없음)는 청크 시작 시점을 그대로 둔다
+      const model = Number(p.seconds) || 0;
+      const hit = findSeconds(index, p.original, model, from);
+      if (hit) { from = hit.pos; set(p, hit.sec); } else set(p, clamp(model));
+      paras.push([model, p.seconds]);
+    }
+    for (const q of Array.isArray(result.keyQuotes) ? result.keyQuotes : []) {
+      if (!q || !q.original) continue;
+      const hit = findSeconds(index, q.original, Number(q.seconds) || 0, 0);
+      if (hit) set(q, hit.sec);
+      else if (q.timestamp) set(q, clamp(q.seconds));
+    }
+    for (const c of Array.isArray(result.chapters) ? result.chapters : []) {
+      if (!c) continue;
+      const model = Number(c.seconds) || 0;
+      let best = null;
+      for (const [pm, fixed] of paras) {
+        const d = Math.abs(pm - model);
+        if (d <= CHAPTER_SNAP_SEC && (!best || d < best.d)) best = { d, fixed };
+      }
+      set(c, best ? best.fixed : clamp(model));
+    }
+    return result;
   }
 
   // 한·중·일(CJK)·한글 문자 비율. 한국어 자막은 출력이 (원문+한글번역) 두 벌인 데다
@@ -657,14 +759,15 @@
     _apiKey = apiKey;
     _context = (context || "").trim().slice(0, 2000); // 과한 입력 방지
 
-    const transcriptText = source.segments
-      ? buildTimestampedText(source.segments)
+    const segments = source.segments ? speechSegments(source.segments) : null;
+    const transcriptText = segments
+      ? buildTimestampedText(segments)
       : (source.rawText || "").trim();
     if (transcriptText.length < 40) throw new Error("자막 내용이 너무 짧습니다.");
 
     const hdr = header(meta);
     const estTokens = estimateOutputTokens(transcriptText);
-    const isRaw = !source.segments;
+    const isRaw = !segments;
 
     // 단일 패스 (짧은 영상). 예상이 빗나가 출력 한도를 넘으면 아래 분할 방식으로 자동 전환.
     if (estTokens <= SINGLE_PASS_BUDGET) {
@@ -675,22 +778,33 @@
           `- 실제 자막 본문이 없고 제목·설명·댓글·관련영상 같은 메타데이터뿐이면, transcript와 chapters는 반드시 빈 배열([])로 두고 변명·설명 문구를 거기에 넣지 마라. 그 경우 oneLiner·topic·keyTakeaways는 확보된 정보 범위에서 작성하되, 내용이 영상 설명 기반임을 topic 끝에 한 문장으로 밝혀라.\n\n---\n${transcriptText}`
         : `${hdr}\n\n아래는 유튜브 영상 자막이다. 각 줄 앞 [숫자]는 시작 시점(초)이다.\n위 원칙에 따라 구조 요약과 한글·원문 병기 트랜스크립트로 정리해줘.` +
           buildCoverageNote(transcriptText, isRaw) + `\n\n---\n${transcriptText}`;
+      // 단일 패스는 트랜스크립트와 목차를 한 번에 만든다. 예산이 빠듯하면 분량이 큰
+      // 트랜스크립트가 예산을 먹고 목차가 중간에서 끊기므로 넉넉히 준다(생성한 만큼만 과금).
+      const single = { schema: FULL_SCHEMA, maxTokens: STRUCT_MAX_OUT, userText };
+      let overflowed = false;
       try {
-        // 단일 패스는 트랜스크립트와 목차를 한 번에 만든다. 예산이 빠듯하면 분량이 큰
-        // 트랜스크립트가 예산을 먹고 목차가 중간에서 끊기므로 넉넉히 준다(생성한 만큼만 과금).
-        return await callJson({ schema: FULL_SCHEMA, maxTokens: STRUCT_MAX_OUT, userText });
+        return realignTimestamps(await callJson(Object.assign({ model: STRUCT_MODEL }, single)), segments);
       } catch (err) {
-        if (!err || !err.overflow) throw err;
-        onProgress("단일 패스 출력이 한도를 넘어 — 구간 분할 방식으로 전환…");
-        // 아래 분할 경로로 떨어진다.
+        if (err && err.overflow) overflowed = true;
+        else if (/overloaded|overload|429|503|529/i.test((err && err.message) || "") || isModelError(err)) {
+          onProgress(isModelError(err) ? "상위 모델 ID 오류 — Haiku로 재시도…" : "상위 모델이 혼잡해 Haiku로 재시도…");
+          try {
+            return realignTimestamps(await callJson(Object.assign({ model: MODEL }, single)), segments);
+          } catch (err2) {
+            if (!err2 || !err2.overflow) throw err2;
+            overflowed = true;
+          }
+        } else throw err;
       }
+      if (overflowed) onProgress("단일 패스 출력이 한도를 넘어 — 구간 분할 방식으로 전환…");
+      // 아래 분할 경로로 떨어진다.
     }
 
     // 긴 영상: 구조 요약 + 트랜스크립트 청크를 동시에(병렬).
     // 청크 크기는 언어(토큰 밀도)에 맞춰 정한다 — 한국어 자막은 출력이 커서 더 잘게 자른다.
     const chunkChars = chunkCharsFor(transcriptText);
-    const chunks = source.segments
-      ? chunkSegments(source.segments, chunkChars).map((segs) => ({
+    const chunks = segments
+      ? chunkSegments(segments, chunkChars).map((segs) => ({
           text: buildTimestampedText(segs),
           startSec: segs.length ? Math.floor(segs[0].start) : 0,
         }))
@@ -726,13 +840,13 @@
     const { structure, structureFailed } = await structurePromise;
     onProgress(structureFailed ? "✗ 구조 요약 실패 (트랜스크립트는 정상)" : "✓ 구조 요약 완료");
 
-    return Object.assign({}, structure, {
+    return realignTimestamps(Object.assign({}, structure, {
       transcript,
       partial: gaps > 0 || structureFailed,
       gaps,
       parts: chunks.length,
       structureFailed,
-    });
+    }), segments);
   }
 
   // ── 내 프로필 자동 정의: 읽은 글들의 요약만으로 "이 독자는 누구인가"를 추론 ──
